@@ -1,13 +1,21 @@
-# Blender-ALAMO-Plugin
+# ALAMO Tools for Blender 5.3
 
-A plugin that allow reading and writing of ALAMO-Engine model(.alo) and animation(.ala) files.  
-Specifically designed to work with Empire at War: Forces of Corruption.
+Import and export ALAMO models (`.alo`) and Forces of Corruption animations (`.ala`).
+This community fork builds on [andrewfullard's 5.x branch](https://github.com/andrewfullard/Blender-ALAMO-Plugin/tree/4771f36a4551db02b938278eb02349ffcefc09d9).
+The [unchanged upstream snapshot](https://github.com/proID/Blender-ALAMO-Plugin/tree/5.x-version) is available for comparison.
 
-## Getting Started
+**Tested on Blender 5.3.1 for Windows x64** in background mode. Checks cover installation, registration,
+model and animation round trips and disabling the add-on. In-game rendering and the interactive UI still need evaluation.
 
-Tested with Blender 4.5. Download the repository. Use the Blender addon installation option and point to the zip of the repository.
-The plugin has to be enabled in Blender. See the official [documentation](https://docs.blender.org/manual/en/latest/editors/preferences/addons.html).  
-If everything worked the Import and Export menus now list options for .ALO and .ALA files.  
+## Install
+
+1. Download [Blender-ALAMO-Plugin-0.5.3.zip](https://github.com/proID/Blender-ALAMO-Plugin/releases/download/v0.5.3/Blender-ALAMO-Plugin-0.5.3.zip) from the release. Keep it zipped.
+2. Open **Edit → Preferences → Add-ons**. Choose **Install from Disk** in the top-right menu and select the release ZIP.
+3. Enable **ALAMO Tools**. Verify that **File → Import** and **File → Export** each list ALO and ALA.
+4. Start with an empty scene. Import a copy of an ALO and export to a separate folder. Retain the source files.
+
+Only one copy of `io_alamo_tools` should be enabled. The release includes the add-on and MIT license.
+Supply your own game models and textures. For texture previews keep the `Models` and `Textures` directories next to one another.
 
 ## Supported formats
 
@@ -32,18 +40,15 @@ object must not have a child of constraint. This will create a new bone in the a
 
 ## Shadow meshes
 
-Shadow meshes are used ingame to render shadows using [shadow volumes](https://en.wikipedia.org/wiki/Shadow_volume).  
-A mesh is considered a shadow mesh when it uses the corresponding shader: 'MeshShadowVolume.fx' or 'RSkinShadowVolume.fx'.  
-Shadow volumes have strict requirements. They need to be water tight, otherwise artifacts will occur.  
-Furthermore the exporter requires the mesh to 
-[be non-manifold](https://docs.blender.org/manual/en/latest/glossary/index.html#term-non-manifold).  
-When trying to export a non manifold shadow mesh the exporter will fail 
-with an appropriate error message and automatically select the problematic geometry.  
-The problematic geometry can be manually selected using a Blender 
-[function](https://docs.blender.org/manual/en/latest/modeling/meshes/selecting.html#select-all-by-trait).  
-Note that the exporter is stricter than the game when it comes to shadow meshes. 
-That means imported models might not be exportable without manually fixing the shadow mesh. 
-However it also means that an exported shadow mesh should not be able to cause artifacts ingame.  
+A mesh using `MeshShadowVolume.fx` or `RSkinShadowVolume.fx` must be a closed manifold for export.
+The importer rejoins vertices along shadow extrusion seams and separates shells that only touch.
+By default it keeps open boundaries visible for editing. In Edit Mode use **Select → Select All by Trait → Non-Manifold**
+to inspect an invalid shadow mesh.
+
+**Fill Shadow Holes (Edges)** is an optional ALO import setting. Its default of `0` leaves holes open.
+For a missing cap with twelve boundary edges, try `12` on a copy. The importer accepts the repair only if
+the resulting shadow is closed and consistently wound. Inspect the new triangles before export.
+An intentional opening may need manual work. The exporter still rejects open shadows.
 
 ## UI
 
@@ -99,12 +104,28 @@ mod directory in order to be found by the game.
 
 ## Animations
 
-When exporting an animation the current animation from the 3D-view is exported.
-Multiple animations can be stored in Blender using the [action editor](https://docs.blender.org/manual/en/latest/editors/dope_sheet/action.html).  
-Animations can be exported in bulk by checking the 'Export Animations' property when exporting a model. This will export every
-action into a separate animation file.  
+Select the active skeleton in the ALAMO sidebar. Single ALA export reads its active action slot.
+Set **Action End Frames** to the last frame to export, counting from frame zero.
+The exporter samples location and rotation from the evaluated pose and writes proxy visibility per frame.
+Scale animation is unsupported.
 
-Scaling in animations is unsupported.
+**Import Animations** looks next to the model for `ModelName_ClipName.ala` files.
+It warns and skips incompatible skeletons. **Export Animations** writes one ALA per matching action.
+For actions with several slots, select the appropriate slot on the rig before export.
+Unrelated object animation and empty actions are ignored. Review batch exports in a new directory.
+
+## Build and test
+
+Run from the repository root with Python 3 and Blender on the path.
+
+```sh
+python scripts/package.py
+blender --background --factory-startup --disable-autoexec --offline-mode --python-exit-code 1 --python tests/blender_smoke.py
+```
+
+The build writes the installable ZIP to `dist/`. The test creates a temporary rig, meshes and animation.
+It checks both success and expected error paths. Look for `ALAMO smoke tests passed` and exit code zero.
+No game files are required.
 
 ## Adding custom shaders
 
@@ -112,8 +133,8 @@ All shader settings are stored in 'settings.py'.
 The 'material_parameter_dict' contains a shader name as a key. The corresponding item is a list of strings. 
 Every string is a shader parameter. Every paramater name needs to match the shaders HLSL parameter name exactly.  
 If a new parameter is used that is not yet used by another shader it has to be added to Blenders material properties.  
-This is done in 'register()' function in '__init__.py'. Adding the property is a single line of code, for reference look at the 
-existing code and the Blender [documentation](https://docs.blender.org/api/current/bpy.props.html). 
+Register the property in `UI_material.py` and delete it in `unregister()`.
+See the [Blender property documentation](https://docs.blender.org/api/current/bpy.props.html).
 
 Every shader also needs a vertex format. This tells the engine what vertex data to pass to the vertex shader. 
 This is implemented with a second dictionary called 'vertex_format_dict', with the key being the shader name and the item the formats name as a string.  
@@ -122,5 +143,5 @@ If a shader uses normal mapping its name has to be added to the 'bumpMappingList
 
 ## References
 
-[Breakdown](https://modtools.petrolution.net/docs/AlaFileFormat) of the Alamo Object File Format.  
-[Breakdown](https://modtools.petrolution.net/docs/AloFileFormat) of the Alamo Animation File Format.
+- [ALAMO Object File Format](https://modtools.petrolution.net/docs/AloFileFormat)
+- [ALAMO Animation File Format](https://modtools.petrolution.net/docs/AlaFileFormat)

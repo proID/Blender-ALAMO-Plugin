@@ -9,13 +9,16 @@ from . import export_ala
 
 bl_info = {
     "name": "ALAMO Tools",
+    "description": "Import and export ALAMO models and Forces of Corruption animations",
+    "location": "File > Import / Export and 3D Viewport > Sidebar > ALAMO",
+    "doc_url": "https://github.com/proID/Blender-ALAMO-Plugin#readme",
     "author": "Gaukler, evilbobthebob, inertial, 1138, rhin0",
-    "version": (0, 0, 4, 5),
+    "version": (0, 5, 3),
     "blender": (4, 5, 0),
     "category": "Import-Export",
 }
 
-ADDON_FOLDER = "io_alamo_tools"
+ADDON_FOLDER = __package__
 
 modules = (
     ".validation",
@@ -26,6 +29,7 @@ modules = (
     ".export_alo",
     ".export_ala",
     ".settings",
+    ".shadow",
     ".utils",
 )
 

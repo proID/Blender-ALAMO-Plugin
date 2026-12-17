@@ -3,7 +3,7 @@ import bpy
 import bmesh
 from . import utils
 
-def create_export_list(collection, exportHiddenObjects, useNamesFrom):
+def create_export_list(collection, exportHiddenObjects):
     export_list = []
 
     if(collection.hide_viewport):
@@ -11,13 +11,10 @@ def create_export_list(collection, exportHiddenObjects, useNamesFrom):
 
     for object in collection.objects:
         if(object.type == 'MESH' and (object.hide_viewport == False or exportHiddenObjects)):
-            if useNamesFrom == 'OBJECT':
-                object.data.name = object.name
-
             export_list.append(object)
 
     for child in collection.children:
-        export_list.extend(create_export_list(child, exportHiddenObjects, useNamesFrom))
+        export_list.extend(create_export_list(child, exportHiddenObjects))
 
     return export_list
 
@@ -330,27 +327,23 @@ def checkTranslationArmature():  # prints warning when translation is not defaul
     return []
 
 def checkProxyKeyframes():
-    local_errors = []
-    actions = bpy.data.actions
-    current_frame = bpy.context.scene.frame_current
+    errors = []
     armature = utils.findArmature()
-    if armature is not None:
-        for action in actions:
-            print(action.name)
-            for fcurve in action.fcurves:
-                print(fcurve.group.name)
-                if fcurve.data_path.find("proxyIsHiddenAnimation") > -1:
-                    previous_keyframe = None
-                    for keyframe in fcurve.keyframe_points:
-                        bpy.context.scene.frame_set(int(keyframe.co[0]))
-                        # TODO Keyframes don't store what action they're from. Maybe check each keyframe against the current action?
-                        this_keyframe = armature.path_resolve(fcurve.data_path)
-                        print(previous_keyframe, this_keyframe)
-                        if this_keyframe == previous_keyframe:
-                            local_errors += [({'WARNING'}, f'ALAMO - {fcurve.group.name} has duplicate keyframe on frame {bpy.context.scene.frame_current}')]
-                        previous_keyframe = this_keyframe
-    bpy.context.scene.frame_set(current_frame)
-    return local_errors
+    if armature is None:
+        return errors
+    for action, slot in utils.action_slots_for_rig(armature):
+        for curve in utils.slot_curves(action, slot):
+            if not curve.data_path.endswith(".proxyIsHiddenAnimation"):
+                continue
+            previous = None
+            for point in curve.keyframe_points:
+                hidden = point.co.y >= 0.5
+                if hidden == previous:
+                    errors.append(({'WARNING'}, f'ALAMO - {action.name}: {curve.data_path} '
+                                   f'has a duplicate keyframe on frame {point.co.x:g}'))
+                previous = hidden
+    return errors
+
 
 def validate(mesh_list):
     errors = []

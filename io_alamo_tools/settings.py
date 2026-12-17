@@ -7,7 +7,7 @@ material_parameter_dict = {
 	"Grass.fx": ["Emissive", "Diffuse", "Diffuse1", "BendScale", "BaseTexture"],
 	"MeshAdditive.fx": ["BaseTexture", "UVScrollRate", "Color"],
 	"MeshAlpha.fx": ["Emissive", "Diffuse", "Specular", "Shininess", "BaseTexture"],
-	"MeshAlphaScroll.fx": ["Emissive", "Diffuse", "Specular", "Shininess", "UVScrollRate" "BaseTexture"],
+	"MeshAlphaScroll.fx": ["Emissive", "Diffuse", "Specular", "Shininess", "UVScrollRate", "BaseTexture"],
 	"MeshBumpColorize.fx": ["Emissive", "Diffuse", "Specular", "Shininess", "Colorization", "UVOffset",
 							"BaseTexture", "NormalTexture"],
 	"MeshBumpColorizeVertex.fx": ["Emissive", "Diffuse", "Specular", "Shininess", "Colorization", "UVOffset",
@@ -91,6 +91,8 @@ billboard_array = {"Disable":0, "Parallel":1, "Face":2, "ZAxis View": 3, "ZAxis 
 
 bumpMappingList = ['MeshBumpColorize.fx', 'MeshBumpReflectColorize.fx', 'MeshBumpColorizeVertex.fx', 'MeshBumpColorizeDetail.fx', "MeshBumpLight.fx", "Planet.fx", "RSkinBumpColorize.fx", "TerrainMeshBump.fx", "Tree.fx", "MeshBumpSpecColorize.fx"]
 
-rotation_curve_name = ['].rotation_quaternion', '].rotation_euler']
+# Only these add-on properties may be addressed by a file's material chunks.
+material_properties = {p for params in material_parameter_dict.values() for p in params if p}
+material_properties.add("DiffuseColor")
 
 #no_UV_Shaders = {"alDefault.fx", "MeshCollision.fx", "MeshShadowVolume.fx", "RSkinShadowVolume.fx"}

@@ -2,3 +2,7 @@
 !.gitignore 
 !*/
 !io_alamo_tools/*
+!scripts/package.py
+!tests/*.py
+__pycache__/
+*.py[cod]

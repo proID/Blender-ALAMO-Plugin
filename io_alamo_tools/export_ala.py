@@ -1,45 +1,16 @@
-import bpy
-from . import settings, utils
-
-from bpy.props import (StringProperty,
-                       BoolProperty,
-                       IntProperty,
-                       FloatProperty,
-                       EnumProperty,
-                       PointerProperty,
-                       )
-from bpy.types import (Panel,
-                       Operator,
-                       PropertyGroup,
-                       )
-import struct
-import mathutils
-import math
-from math import pi
-from mathutils import Vector
-from bpy.props import *
-from bpy_extras.io_utils import ExportHelper, ImportHelper
-from bpy_extras import anim_utils
-import sys
 import os
-import bmesh
-from contextlib import contextmanager
+import struct
 
-@contextmanager
-def disable_exception_traceback():
-    """
-    All traceback information is suppressed and only the exception type and value are printed
-    Used to make user friendly errors
-    """
-    default_value = getattr(sys, "tracebacklimit", 1000)  # `1000` is a Python's default value
-    sys.tracebacklimit = 0
-    yield
-    sys.tracebacklimit = default_value  # revert changes
+import bpy
+import mathutils
+from bpy.props import StringProperty
+
+from . import utils
+
 
 def chunk_size(size):
-            #high bit is used to determine if a chunk holds chunks or data
-            #add 2147483648 instead of binary operation
-            return size+2147483648
+    return size | 0x80000000
+
 
 def get_relative_matrix(pose):
     """Pose matrix relative to the parent bone (or armature space for root bones)."""
@@ -93,7 +64,7 @@ def calculateTranslationOffset(bone, armature, translationList, translationSampl
         return get_relative_translation(armature.pose.bones[bone.name])
 
     index = translationList.index(bone.name)
-    minimum = [65535, 65535, 65535]
+    minimum = [float("inf")] * 3
     for frameSamples in translationSamples:
         translation_relative = frameSamples[index]
         for axis in range(3):
@@ -121,9 +92,9 @@ def create_translation_frame_data(frameSamples, translationList, translationOffs
     for name, translation_relative in zip(translationList, frameSamples):
         offset = translationOffsets[name]
         scale = translationScales[name]
-        chunk += struct.pack("<H", int((translation_relative[0] - offset[0]) / scale[0]))
-        chunk += struct.pack("<H", int((translation_relative[1] - offset[1]) / scale[1]))
-        chunk += struct.pack("<H", int((translation_relative[2] - offset[2]) / scale[2]))
+        for axis in range(3):
+            sample = round((translation_relative[axis] - offset[axis]) / scale[axis])
+            chunk += struct.pack("<H", max(0, min(65535, sample)))
     return chunk
 
 def wrap_data_chunk(chunk_id, data):
@@ -140,57 +111,41 @@ def create_rotation_data(rotationData):
 
 # ---------------------------------------------------------------------------
 
-def enter_pose_mode(armature):
-    # for animation data we have to go into pose mode
-    utils.setModeToObject()
-
-    # select the skeleton
-    armature.select_set(True)
-    bpy.context.view_layer.objects.active = armature
-    bpy.ops.object.mode_set(mode='POSE')  # enter pose mode
-
 def create_animation():
-
-    chunk = b''
-    # get armature name
     armature = utils.findArmature()
-    if armature == None:
-        self.report({"WARNING"}, "No armature found!")
-        return b''
+    action = utils.getCurrentAction()
+    if not armature or not action:
+        raise ValueError("Select an ALAMO armature and an active action before exporting")
 
-    chunk += create_anim_info_chunk(armature)
-
-    rotationList = []
-    translationList = []
-
-    anim_data = armature.animation_data
-
-    if anim_data == None:
-        return b''
-    
-    # v5.x animation system, get channel bag for action slot
-    channelbag = anim_utils.action_get_channelbag_for_slot(anim_data.action, anim_data.action_slot)
-
-    # iterate over every pose bone
-    for pose in armature.pose.bones:
-        # iterate over every fcurves data (keyframes)
-        for curve in channelbag.fcurves:
-            # by spliting and comparing the data path we know which bone has rotation/location keyframes
-            if curve.data_path.split('"')[1] == pose.name and curve.data_path.split('"')[2] == '].location':
-                if (not (pose.name in translationList)): translationList.append(pose.name)  # if list doesnt contaion bone name add it
-            if curve.data_path.split('"')[1] == pose.name and curve.data_path.split('"')[2] in settings.rotation_curve_name:
-                if (not (pose.name in rotationList)):
-                    rotationList.append(pose.name)  # if list doesnt contaion bone name add it
-
+    # RNA paths also work for quoted bone names. Object transforms and other
+    # slots in the same action must not become bone tracks.
+    paths = {curve.data_path for curve in utils.active_curves(armature)}
     exportBones = [bone for bone in armature.data.bones if bone.name != "Root"]
-    visibilityBones = [bone for bone in exportBones if has_visibility_data(armature, bone)]
+    translationList, rotationList, visibilityBones = [], [], []
+    rotations = ('rotation_quaternion', 'rotation_euler', 'rotation_axis_angle')
+    for bone in exportBones:
+        pose = armature.pose.bones[bone.name]
+        if pose.path_from_id("location") in paths:
+            translationList.append(bone.name)
+        if any(pose.path_from_id(prop) in paths for prop in rotations):
+            rotationList.append(bone.name)
+        if any(p and p.path_from_id("proxyIsHiddenAnimation") in paths for p in (pose, pose.parent)):
+            visibilityBones.append(bone)
+    if not (rotationList or translationList or visibilityBones):
+        raise ValueError("The active action slot has no supported bone channels")
 
-    enter_pose_mode(armature)
-
-    # single pass over every frame, collecting all per-frame data
     scene = bpy.context.scene
-    animLength = utils.getCurrentAction().AnimationEndFrame
+    frame, subframe = scene.frame_current, scene.frame_subframe
+    try:
+        return sample_animation(armature, action.AnimationEndFrame, exportBones,
+                                translationList, rotationList, visibilityBones)
+    finally:
+        scene.frame_set(frame, subframe=subframe)
 
+
+def sample_animation(armature, animLength, exportBones, translationList, rotationList, visibilityBones):
+    scene = bpy.context.scene
+    chunk = create_anim_info_chunk(animLength, len(exportBones), len(translationList), len(rotationList))
     translationSamples = []  # one list of relative translations per frame
     rotationData = b''
     visibilityBits = {bone.name: '' for bone in visibilityBones}
@@ -229,11 +184,7 @@ def create_animation():
 
     return header + chunk
 
-def create_anim_info_chunk(armature):
-
-    action = utils.getCurrentAction()
-    animLength = action.AnimationEndFrame
-
+def create_anim_info_chunk(animLength, bone_count, translations, rotations):
     chunk = b'\x01\x04'  # mini chunk name and length
     chunk += struct.pack("<I", animLength + 1)  # number of animation frames
 
@@ -241,28 +192,11 @@ def create_anim_info_chunk(armature):
     chunk += struct.pack("<f", 30)
 
     chunk += b'\x03\x04'  # mini chunk length
-    chunk += struct.pack("<I", len(
-        armature.data.bones))  # add number of bones
+    chunk += struct.pack("<I", bone_count)
 
-    locationTracks = 0  # number of bones with location keyframes
-    rotationTracks = 0  # number of bones with rotation keyframes
-    # calculate location and rotation block sizes
-    # iterate over every pose bone
-    for pose in armature.pose.bones:  # iterate over every bone
-        anim_data = armature.animation_data
-        if anim_data == None:
-            raise RuntimeError('Warning: no animation data found')
-        
-        # v5.x animation system, get channel bag for action slot
-        channelbag = anim_utils.action_get_channelbag_for_slot(anim_data.action, anim_data.action_slot)
-        # iterate over every fcurves data (keyframes)
-        for curve in channelbag.fcurves:
-            # by spliting and comparing the data path we know which bone has rotation/location keyframes
-            if curve.data_path.split('"')[1] == pose.name and curve.data_path.split('"')[2] == '].location':
-                locationTracks += 1
-            if curve.data_path.split('"')[1] == pose.name and curve.data_path.split('"')[
-                2] == '].rotation_quaternion':
-                rotationTracks += 1
+    # ALA stores complete vectors/quaternions even when only one axis is keyed.
+    locationTracks = 3 * translations
+    rotationTracks = 4 * rotations
 
     # add rotationBlockSize
     chunk += b'\x0b\x04'  # mini chunk name and length
@@ -377,16 +311,6 @@ def create_bone_animation_info_chunk(bone, translationList, rotationList, armatu
 
     return chunk + visibility_chunk
 
-def has_visibility_data(armature, bone):
-    channelbag = anim_utils.action_get_channelbag_for_slot(armature.animation_data.action, armature.animation_data.action_slot)
-    for curve in channelbag.fcurves:
-        # by spliting and comparing the data path we know which bone has visibility keyframes
-        parts = curve.data_path.split('"')
-        if (parts[2] == '].proxyIsHiddenAnimation'):
-            if parts[1] == bone.name or (bone.parent is not None and bone.parent.name == parts[1]):
-                return True
-    return False
-
 def create_visibility_chunk(binary):
     """binary: string of '0'/'1' per frame, or None if the bone has no visibility data."""
     if binary is None:
@@ -409,14 +333,10 @@ def create_visibility_chunk(binary):
 class AnimationExporter():
 
     def exportAnimation(self, path):
-        if os.access(path, os.W_OK) or not os.access(path, os.F_OK):
-            file = open(path, 'wb')  # open file in read binary mode
-            file.write(create_animation())
-            file.close()
-            file = None
-        else:
-            with disable_exception_traceback():
-                raise Exception(f"ALAMO - EXPORT FAILED; can't write {os.path.split(path)[1]}")
+        data = create_animation()
+        with open(path, 'wb') as stream:
+            stream.write(data)
+
 
 class ALA_Exporter(bpy.types.Operator):
 
@@ -431,7 +351,7 @@ class ALA_Exporter(bpy.types.Operator):
     filename_ext = ".ala"
     filter_glob : StringProperty(default="*.ala", options={'HIDDEN'})
 
-    filepath : StringProperty(name="File Path", description="Filepath used for exporting the ALO file", maxlen=1024,
+    filepath : StringProperty(name="File Path", description="Filepath used for exporting the ALA file", maxlen=1024,
                               default="")
 
 
@@ -439,8 +359,13 @@ class ALA_Exporter(bpy.types.Operator):
 
         path = self.properties.filepath
 
-        exporter = AnimationExporter()
-        exporter.exportAnimation(path)
+        if os.path.splitext(path)[1].lower() != self.filename_ext:
+            path += self.filename_ext
+        try:
+            AnimationExporter().exportAnimation(path)
+        except (ValueError, OSError) as exc:
+            self.report({'ERROR'}, f"ALAMO - {exc}")
+            return {'CANCELLED'}
 
         return {'FINISHED'}  # this lets blender know the operator finished successfully.
 

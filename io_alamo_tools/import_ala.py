@@ -22,7 +22,11 @@ from bpy_extras.io_utils import ExportHelper, ImportHelper
 import sys
 import os
 import bmesh
-import binascii
+
+
+class IncompatibleAnimationError(ValueError):
+    """An animation uses a different skeleton or unsupported format."""
+
 
 class animation_data():
         def __init__(self):
@@ -60,35 +64,13 @@ def read_length(file):
     return length
 
 def read_visibility_data(data, bone_Name):
-    length = struct.unpack("<I",file.read(4))[0]
+    length = utils.read_int(file.read(4))
+    # Visibility is little-endian within each byte, including 0x0B and 0xB0.
+    packed = file.read(length)
+    if len(packed) * 8 < data.num_frames:
+        raise ValueError(f"Truncated visibility track for {bone_Name}")
+    data.visibilityDict[bone_Name] = ''.join(f'{v:08b}'[::-1] for v in packed)[:data.num_frames]
 
-    bytes = file.read(length)
-    string = str(binascii.hexlify(bytes))[2:-1]
-
-    string = string.replace('x', '').replace('b', '').replace('\\', '').replace('\'', '')#.replace('<', '')
-    binary = ''
-    counter = 0
-
-    while counter < len(string):
-        slice = string[counter:counter+1]
-        slice += string[counter+1:counter+2]
-        binary_part = bin(int(slice, 16))[2:].zfill(8)
-        binaryReverse = binary_part[::-1] #file is little endian, reverse byte
-        binary += binaryReverse
-        counter += 2
-
-    if bone_Name in data.visibilityDict:
-        bone_Name += ".001"
-        counter = 2
-        while bone_Name in visibilityDict:
-            if counter < 10:
-                bone_Name = bone_Name[0:len(bone_Name)-4] + ".00" + str(counter)
-            elif counter < 100:
-                bone_Name = bone_Name[0:len(bone_Name)-4] +".0" + str(counter)
-            else:
-                bone_Name = bone_Name[0:len(bone_Name)-4] + "." + str(counter)
-            counter += 1
-    data.visibilityDict[bone_Name] = binary
 
 def read_translation_data(data):
     counter_limit = data.num_frames * data.translation_block_size * 3
@@ -119,13 +101,14 @@ def read_rotation_data(data):
 
 def read_next_chunk(path):
     data = animation_data()
-    while(file.tell() < os.path.getsize(path)):
+    file_size = os.path.getsize(path)
+    while file.tell() < file_size:
         active_chunk = file.read(4)
         if active_chunk == b"\x00\x10\x00\00":
             file.seek(4, 1)  # skip size
         elif active_chunk == b"\x01\x10\x00\00":
             if(struct.unpack("<I", file.read(4))[0] != 36):
-                raise("Base EaW animation format not supported, use converter")
+                raise IncompatibleAnimationError("Convert this animation to Forces of Corruption format first")
             read_animation_information(data);
         elif active_chunk == b"\x02\x10\x00\00":
             file.seek(4, 1)  # skip size
@@ -133,6 +116,8 @@ def read_next_chunk(path):
             length = read_length(file)
             global end_position
             end_position = file.tell() + length
+            if end_position > file_size:
+                raise ValueError("Truncated ALA bone chunk")
             read_bone_animation_info(data);
         elif active_chunk == b"\x0A\x10\x00\00":
             file.seek(4, 1)  # skip size
@@ -157,28 +142,15 @@ def read_animation_information(data):
     data.scale_block_size = utils.read_int(file.read(4))
 
 def read_bone_name(data):
-    bytes = file.read(1) + bytearray(3)
-    length = struct.unpack("<I", bytes)[0]  # get string length
-    boneName = ""
-    counter = 0
-    while counter < length - 1:
-        letter = str(file.read(1))
-        letter = letter[2:len(letter) - 1]
-        boneName += letter
-        counter += 1
-    file.seek(1, 1)  # skip end byte of name
-    if boneName in data.visibilityDict:
-        boneName += ".001"
-        counter = 2
-        while boneName in data.visibilityDict:
-            if counter < 10:
-                boneName = boneName[0:len(boneName)-4] + ".00" + str(counter)
-            elif counter < 100:
-                boneName = boneName[0:len(boneName)-4] +".0" + str(counter)
-            else:
-                boneName = boneName[0:len(boneName)-4] + "." + str(counter)
-            counter += 1
-    return boneName
+    length = struct.unpack("<B", file.read(1))[0]
+    name = file.read(length).rstrip(b'\x00').decode('utf-8', errors='replace')
+    candidate = name
+    suffix = 1
+    while candidate in data.bone_name_list:
+        candidate = f"{name}.{suffix:03d}"
+        suffix += 1
+    return candidate
+
 
 def read_bone_animation_info(data):
     bone_Name = None
@@ -271,7 +243,7 @@ def read_bone_animation_info(data):
     if chunk == b"\x07\x10\x00\00":
         read_visibility_data(data, bone_Name)
     else:
-        file.seek(-4,1)
+        file.seek(-len(chunk), 1)
 
 def create_animation(data):
     action = utils.getCurrentAction()
@@ -320,7 +292,7 @@ def create_animation(data):
             translationMatrix = mathutils.Matrix.Translation(location_unpacked).to_4x4()
             rotationMatrix = rotation_unpacked.to_matrix().to_4x4()
 
-            if data.bone_name_list[data.bone_index[bone_counter]-1] in armature.pose.bones:
+            if data.bone_name_list[bone_counter] in armature.pose.bones:
                 pose = armature.pose.bones[data.bone_name_list[bone_counter]]  #pose bone of current bone
                 bone = armature.data.bones[data.bone_name_list[bone_counter]]    #bone of current bone
 
@@ -332,7 +304,7 @@ def create_animation(data):
                 if data.rotation_index[bone_counter] != -1 or fps_counter == 0 or fps_counter == data.num_frames - 1:
                      pose.keyframe_insert(data_path='rotation_quaternion')
 
-                if data.translation_index[bone_counter] != -1:
+                if data.translation_index[bone_counter] != -1 or fps_counter == 0:
                     pose.keyframe_insert(data_path='location')
 
                 if bone.name in data.visibilityDict:
@@ -345,43 +317,35 @@ def create_animation(data):
     scene.frame_set(0)
 
 def validate(data):
-        armature = utils.findArmature()
-        fitting = True
-        for name in data.bone_name_list:
-            if(name not in armature.data.bones):
-                fitting = False
-                break
-        if(fitting):
-            return True
-        raise Exception("animation bones not matching active armature")
+    armature = utils.findArmature()
+    if armature is None:
+        raise IncompatibleAnimationError("Select an ALAMO armature before importing an animation")
+    if data.num_frames < 1 or data.num_bones < 1 or data.num_bones != len(data.bone_name_list):
+        raise ValueError("Invalid ALA frame or bone count")
+    for name in data.bone_name_list:
+        if name not in armature.data.bones:
+            raise IncompatibleAnimationError(f'Bone "{name}" does not belong to {armature.name}')
 
-class AnimationImporter():
+
+class AnimationImporter:
     def loadAnimation(self, filePath):
-            global file
-            file = open(filePath, 'rb') # 'rb' - open for reading in binary mode
+        global file
+        with open(filePath, 'rb') as file:
             data = read_next_chunk(filePath)
-            if(validate(data)):
+        validate(data)
 
-                filePath = filePath[0:-4]
-                fileNameIndex = filePath.rfind("\\") + 1
-                fileName = filePath[fileNameIndex:]
+        name = os.path.splitext(os.path.basename(filePath))[0]
+        model = bpy.context.scene.modelFileName
+        if model and name.casefold().startswith(model.casefold() + "_"):
+            name = name[len(model) + 1:]
 
-                modelName = bpy.context.scene.modelFileName #doesn't always match
+        arm = utils.findArmature()
+        animation = arm.animation_data_create()
+        action = bpy.data.actions.new(name)
+        animation.action = action
+        animation.action_slot = action.slots.new(id_type='OBJECT', name=arm.name)
+        create_animation(data)
 
-                if(modelName != ""):
-                    if(modelName == fileName[:len(modelName)]):
-                        fileName = fileName[len(modelName)+1:]
-
-                action = bpy.data.actions.new("")
-                action.name = fileName
-
-                arm = utils.findArmature()
-
-                if not arm.animation_data:
-                    arm.animation_data_create()
-                arm.animation_data.action = action
-
-                create_animation(data)
 
 class ALA_Importer(bpy.types.Operator):
     """ALA Importer"""      # blender will use this as a tooltip for menu items and buttons.
@@ -401,7 +365,11 @@ class ALA_Importer(bpy.types.Operator):
 
         importer = AnimationImporter()
         animPath = self.properties.filepath
-        importer.loadAnimation(animPath)
+        try:
+            importer.loadAnimation(animPath)
+        except (ValueError, OSError, struct.error) as exc:
+            self.report({'ERROR'}, f"ALAMO - {exc}")
+            return {'CANCELLED'}
         utils.setModeToObject()
         return {'FINISHED'}            # this lets blender know the operator finished successfully.
 

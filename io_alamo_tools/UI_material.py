@@ -197,57 +197,49 @@ def register():
 
 
 def unregister():
+    del bpy.types.Material.BlendSharpness
+    del bpy.types.Material.MappingScale
+    del bpy.types.Material.AtmospherePower
+    del bpy.types.Material.CityColor
+    del bpy.types.Material.Atmosphere
+    del bpy.types.Material.DistortionScale
+    del bpy.types.Material.TFreq
+    del bpy.types.Material.SFreq
+    del bpy.types.Material.CloudScale
+    del bpy.types.Material.CloudScrollRate
+    del bpy.types.Material.Diffuse1
+    del bpy.types.Material.BendScale
+    del bpy.types.Material.DistortUVScrollRate
+    del bpy.types.Material.WaveUVScrollRate
+    del bpy.types.Material.BaseUVScrollRate
+    del bpy.types.Material.DistortUVScale
+    del bpy.types.Material.WaveUVScale
+    del bpy.types.Material.BaseUVScale
+    del bpy.types.Material.EdgeBrightness
+    del bpy.types.Material.DiffuseColor
+    del bpy.types.Material.UVScrollRate
+    del bpy.types.Material.Color
+    del bpy.types.Material.UVOffset
+    del bpy.types.Material.DebugColor
+    del bpy.types.Material.Colorization
+    del bpy.types.Material.Shininess
+    del bpy.types.Material.Specular
+    del bpy.types.Material.Diffuse
+    del bpy.types.Material.Emissive
+    del bpy.types.Material.shaderList
+    del bpy.types.Material.CloudNormalTexture
+    del bpy.types.Material.CloudTexture
+    del bpy.types.Material.DistortionTexture
+    del bpy.types.Material.WaveTexture
+    del bpy.types.Material.SpecularTexture
+    del bpy.types.Material.GlossTexture
+    del bpy.types.Material.NormalTexture
+    del bpy.types.Material.NormalDetailTexture
+    del bpy.types.Material.DetailTexture
+    del bpy.types.Material.BaseTexture
+
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)
-
-    bpy.types.Material.BaseTexture
-    bpy.types.Material.DetailTexture
-    bpy.types.Material.NormalTexture
-    bpy.types.Material.NormalDetailTexture
-    bpy.types.Material.GlossTexture
-    bpy.types.Material.WaveTexture
-    bpy.types.Material.DistortionTexture
-    bpy.types.Material.SpecularTexture
-    bpy.types.Material.CloudTexture
-    bpy.types.Material.CloudNormalTexture
-
-    bpy.types.Material.shaderList
-    bpy.types.Material.Emissive
-    bpy.types.Material.Diffuse
-    bpy.types.Material.Specular
-    bpy.types.Material.Shininess
-    bpy.types.Material.Colorization
-    bpy.types.Material.DebugColor
-    bpy.types.Material.UVOffset
-    bpy.types.Material.Color
-    bpy.types.Material.UVScrollRate
-    bpy.types.Material.DiffuseColor
-    # shield shader properties
-    bpy.types.Material.EdgeBrightness
-    bpy.types.Material.BaseUVScale
-    bpy.types.Material.WaveUVScale
-    bpy.types.Material.DistortUVScale
-    bpy.types.Material.BaseUVScrollRate
-    bpy.types.Material.WaveUVScrollRate
-    bpy.types.Material.DistortUVScrollRate
-    # tree properties
-    bpy.types.Material.BendScale
-    # grass properties
-    bpy.types.Material.Diffuse1
-    # skydome.fx properties
-    bpy.types.Material.CloudScrollRate
-    bpy.types.Material.CloudScale
-    # nebula.fx properties
-    bpy.types.Material.SFreq
-    bpy.types.Material.TFreq
-    bpy.types.Material.DistortionScale
-    # planet.fx properties
-    bpy.types.Material.Atmosphere
-    bpy.types.Material.CityColor
-    bpy.types.Material.AtmospherePower
-    # tryplanar mapping properties
-    bpy.types.Material.MappingScale
-    bpy.types.Material.BlendSharpness
 
 
 if __name__ == "__main__":

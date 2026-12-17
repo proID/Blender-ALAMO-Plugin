@@ -19,11 +19,9 @@ from math import pi
 from mathutils import Vector
 from bpy.props import *
 from bpy_extras.io_utils import ExportHelper, ImportHelper
-import sys
 import os
 import bmesh
 import copy
-from contextlib import contextmanager
 
 def skeletonEnumCallback(scene, context):
     armatures = [('None', 'None', '', '', 0)]
@@ -35,17 +33,6 @@ def skeletonEnumCallback(scene, context):
 
     return armatures
 
-
-@contextmanager
-def disable_exception_traceback():
-    """
-    All traceback information is suppressed and only the exception type and value are printed
-    Used to make user friendly errors
-    """
-    default_value = getattr(sys, "tracebacklimit", 1000)  # `1000` is a Python's default value
-    sys.tracebacklimit = 0
-    yield
-    sys.tracebacklimit = default_value  # revert changes
 
 class ALO_Exporter(bpy.types.Operator, ExportHelper):
 
@@ -292,9 +279,9 @@ class ALO_Exporter(bpy.types.Operator, ExportHelper):
 
         #mesh and materials
 
-        def create_mesh_name_chunk(mesh):
+        def create_mesh_name_chunk(name):
             mesh_name_chunk = b"\x01\x04\x00\00"  # add chunk header
-            mesh_name_encoded = bytes(utils.clean_name(mesh.name), 'utf-8') + b"\x00"  # create name
+            mesh_name_encoded = bytes(utils.clean_name(name), 'utf-8') + b"\x00"
             mesh_name_chunk += utils.pack_int(len(mesh_name_encoded))  # add lenth
             mesh_name_chunk += mesh_name_encoded  # add name
             file.write(mesh_name_chunk)
@@ -363,16 +350,6 @@ class ALO_Exporter(bpy.types.Operator, ExportHelper):
                 self.bone_index = 0
                 self.face_index = 0
 
-        #list of script-added modifiers on current object
-        #used to clean up if runtime error is raised
-        globalCleanupModifierList = []
-
-        def cleanUpModifiers(object):
-            global globalCleanupModifierList
-            for modifier in globalCleanupModifierList:
-                object.modifiers.remove(modifier)
-            object.to_mesh_clear()
-
         def create_mesh(mesh_list, bone_name_per_alo_index):
             for object in mesh_list:
 
@@ -384,50 +361,34 @@ class ALO_Exporter(bpy.types.Operator, ExportHelper):
                 #jump back here to update the chunk size
                 jumpPointSize = file.tell()-4
 
-                triangleModifier = object.modifiers.new('Triangulate', 'TRIANGULATE')
+                triangle = object.modifiers.new('Triangulate', 'TRIANGULATE')
+                targets = [(mod, mod.object) for mod in object.modifiers if mod.type == "ARMATURE"]
+                was_hidden = object.hide_viewport
+                mesh = None
+                try:
+                    try:
+                        for mod, _ in targets:
+                            mod.object = None
+                        object.hide_viewport = False
+                        depsgraph = context.evaluated_depsgraph_get()
+                        evaluated = object.evaluated_get(depsgraph)
+                        mesh = bpy.data.meshes.new_from_object(
+                            evaluated, preserve_all_data_layers=True, depsgraph=depsgraph)
+                    finally:
+                        object.hide_viewport = was_hidden
+                        for mod, target in targets:
+                            mod.object = target
 
-                global globalCleanupModifierList
-                globalCleanupModifierList = []
-                globalCleanupModifierList.append(triangleModifier)
-
-                #disable armature for export by setting target to None
-                armatureTarget = None
-                for modifier in object.modifiers:  # check if object has skeleton by checking for rig modifier
-                    if modifier.type == "ARMATURE":
-                        armatureTarget = modifier.object
-                        modifier.object = None
-
-                #if object is disabled modifiers are not evaluated
-                #temporarily unhide
-                wasHidden = object.hide_viewport
-                object.hide_viewport = False;
-
-                depsgraph = context.evaluated_depsgraph_get()
-                object_eval = object.evaluated_get(depsgraph)
-                mesh = bpy.data.meshes.new_from_object(object_eval, preserve_all_data_layers=True, depsgraph=depsgraph)
-
-                object.hide_viewport = wasHidden;
-
-                #reenable armature modifier
-                for modifier in object.modifiers:  # check if object has skeleton by checking for rig modifier
-                    if modifier.type == "ARMATURE":
-                        modifier.object = armatureTarget
-
-                material_list = []
-                for material in mesh.materials:
-                    material_is_used = check_if_material_is_used(material, mesh)
-                    if material_is_used:
-                        material_list.append(material)
-
-                create_mesh_name_chunk(mesh)
-                create_mesh_info_chunk(object, material_list)
-
-                sub_mesh_data_chunk = b''
-                for material in material_list:
-                    create_material_chunk(material)
-                    create_sub_mesh_data_chunk(mesh, material, object, bone_name_per_alo_index)
-
-                cleanUpModifiers(object)
+                    materials = [mat for mat in mesh.materials if check_if_material_is_used(mat, mesh)]
+                    create_mesh_name_chunk(object.name if self.useNamesFrom == 'OBJECT' else object.data.name)
+                    create_mesh_info_chunk(object, materials)
+                    for material in materials:
+                        create_material_chunk(material)
+                        create_sub_mesh_data_chunk(mesh, material, object, bone_name_per_alo_index)
+                finally:
+                    object.modifiers.remove(triangle)
+                    if mesh is not None:
+                        bpy.data.meshes.remove(mesh)
 
                 jumpEndPoint = file.tell()
                 file.seek(jumpPointSize, 0)
@@ -471,7 +432,6 @@ class ALO_Exporter(bpy.types.Operator, ExportHelper):
 
                     for index in group_index_list:
                         if index == None:
-                            cleanUpModifiers(object)
                             self.report({"ERROR"}, f'ALAMO - Missing vertex group on object: {object.name}')
 
                     group_index_list.sort()
@@ -608,7 +568,7 @@ class ALO_Exporter(bpy.types.Operator, ExportHelper):
                 face1 = edge.link_faces[0]
                 face2 = edge.link_faces[1]
 
-                if face1.normal != face2.normal:
+                if tuple(face1.normal) != tuple(face2.normal):
                     f1v1 = per_face_vertex_id[face1.index][edge.verts[0].index]
                     f1v2 = per_face_vertex_id[face1.index][edge.verts[1].index]
 
@@ -940,8 +900,8 @@ class ALO_Exporter(bpy.types.Operator, ExportHelper):
 
             def calc_bb_list(list_start):
                 current_entry = list_start
-                bb_min = list_start.elem.bb_min
-                bb_max = list_start.elem.bb_max
+                bb_min = list_start.elem.bb_min.copy()
+                bb_max = list_start.elem.bb_max.copy()
                 while(current_entry != None):
                     current_bb_min = current_entry.elem.bb_min
                     current_bb_max = current_entry.elem.bb_max
@@ -1093,7 +1053,7 @@ class ALO_Exporter(bpy.types.Operator, ExportHelper):
                 def __init__(self, min, max):
                     self.bb_min = min
                     self.bb_max = max
-                    self.bb_mean = min + max / 2
+                    self.bb_mean = (min + max) / 2
                     self.parent_space_min = None
                     self.parent_space_max = None
                     self.link = None
@@ -1165,14 +1125,15 @@ class ALO_Exporter(bpy.types.Operator, ExportHelper):
             current_entry.next_elem = None
 
             bb = calc_bb_list(list_start)
-            root = treeNode(bb[0], bb[1])
+            # A single triangle is already a complete one-leaf collision tree.
+            root = list_start.elem if list_start.next_elem is None else treeNode(bb[0], bb[1])
             root.parent_space_min = mathutils.Vector((0, 0, 0))
             root.parent_space_max = mathutils.Vector((255, 255, 255))
             #print('median cut starts')
-            median_cut(root, list_start)
-            #print('parent space calculation starts')
-            calc_parent_space_recursive(root)
-            #print('tree to array starts')
+            if not root.leaf:
+                median_cut(root, list_start)
+                calc_parent_space_recursive(root)
+
             array = tree_to_array(root)
             #print('writing starts')
             treeNodeChunk = b''
@@ -1356,68 +1317,31 @@ class ALO_Exporter(bpy.types.Operator, ExportHelper):
             #add 2147483648 instead of binary operation
             return size+2147483648
 
-        def exportFailed():
-            with disable_exception_traceback():
-                raise Exception('ALAMO - EXPORT FAILED')
-
-        def unhide():
-            hiddenList = []
-            for object in bpy.data.objects:
-                hiddenList.append(object.hide_render)
-                object.hide_render = False
-            return hiddenList
-
-        def hide(hiddenList):
-            counter = 0
-            for object in bpy.data.objects:
-                object.hide_render =  hiddenList[counter]
-                counter += 1
-
-        #hidden objects and collections can't be accessed, avoid problems
-        def unhide_collections(collection_parent):
-            collection_is_hidden_list = []
-            for collection in collection_parent.children:
-                collection_is_hidden_list.append(collection.hide_viewport)
-                collection.hide_viewport = False
-
-            for collection in collection_parent.children:
-                collection_is_hidden_list.append(collection.hide_viewport)
-
-            return collection_is_hidden_list
-
-
-        def hide_collections(collection_parent, collection_is_hidden_list, counter):
-            for collection in collection_parent.children:
-                collection.hide_viewport = collection_is_hidden_list[counter]
-                counter += 1
-
-            for collection in collection_parent.children:
-                counter = hide_collections(collection, collection_is_hidden_list, counter)
-
-            return counter
-
-
-
         def exportAnimations(filePath):
-
             arm = utils.findArmature()
-            if(arm == None or arm.animation_data == None):
+            if not arm or not arm.animation_data:
                 return
 
-            #remove ending
-            filePath = filePath[0:-4]
-            fileNameIndex = filePath.rfind("\\") + 1
-            path = filePath[0:fileNameIndex]
-            fileName = filePath[fileNameIndex:]
-
+            data = arm.animation_data
+            previous_action, previous_slot = data.action, data.action_slot
+            frame, subframe = context.scene.frame_current, context.scene.frame_subframe
+            # Resolve all slots before changing any assignments.
+            clips = list(utils.action_slots_for_rig(arm))
             exporter = export_ala.AnimationExporter()
+            try:
+                for action, slot in clips:
+                    if any(c in action.name for c in '/\\:'):
+                        raise ValueError(f'Invalid character in animation name: {action.name}')
+                    data.action = action
+                    data.action_slot = slot
+                    exporter.exportAnimation(os.path.splitext(filePath)[0] + "_" + action.name + ".ALA")
+            finally:
+                data.action = previous_action
+                if previous_action:
+                    data.action_slot = previous_slot
+                context.scene.frame_set(frame, subframe=subframe)
 
-            for action in bpy.data.actions:
-                arm.animation_data.action = action
-                exporter.exportAnimation(filePath + "_" + action.name + ".ALA")
-
-
-        mesh_list = validation.create_export_list(bpy.context.scene.collection, self.exportHiddenObjects, self.useNamesFrom)
+        mesh_list = validation.create_export_list(context.scene.collection, self.exportHiddenObjects)
 
         if self.exportSelectedOnly:
             selected = set(bpy.context.selected_objects)
@@ -1430,37 +1354,46 @@ class ALO_Exporter(bpy.types.Operator, ExportHelper):
         #check if export objects satisfy requirements (has material, UVs, ...)
         messages = validation.validate(mesh_list)
         
-        if messages is not None and len(messages) > 0:
-            for message in messages:
-                self.report(*message)
-            exportFailed()
-
-        
-        hiddenList = unhide()
-        collection_is_hidden_list = unhide_collections(bpy.context.scene.collection)
+        for message in messages:
+            self.report(*message)
+        if any('ERROR' in level for level, _ in messages):
+            return {'CANCELLED'}
 
         path = self.properties.filepath
-
+        if os.path.splitext(path)[1].lower() != self.filename_ext:
+            path += self.filename_ext
+        active = context.view_layer.objects.active
+        mode = active.mode if active else 'OBJECT'
+        selected = list(context.selected_objects)
+        hidden = [c for c in context.scene.collection.children_recursive if c.hide_viewport]
+        rig = utils.findArmature()
+        rig_hidden = rig.hide_render if rig else False
         global file
-
-        if os.access(path, os.W_OK) or not os.access(path, os.F_OK):
-            file = open(path, 'wb')  # open file in read binary mode
-
-            bone_name_per_alo_index = create_skeleton()
-            create_mesh(mesh_list, bone_name_per_alo_index)
-            create_connections(mesh_list)
-
-            file.close()
-            file = None
-            #removeShadowDoubles()
-            hide(hiddenList)
-            hide_collections(bpy.context.scene.collection, collection_is_hidden_list, 0)
-
-            if(self.exportAnimations):
+        try:
+            for collection in hidden:
+                collection.hide_viewport = False
+            with open(path, 'wb') as file:
+                bone_names = create_skeleton()
+                create_mesh(mesh_list, bone_names)
+                create_connections(mesh_list)
+            if self.exportAnimations:
                 exportAnimations(path)
-        else:
-            self.report({"ERROR"}, f'ALAMO - Could not write to {os.path.split(path)[1]}')
-            exportFailed()
+        except (ValueError, OSError) as exc:
+            self.report({'ERROR'}, f"ALAMO - {exc}")
+            return {'CANCELLED'}
+        finally:
+            utils.setModeToObject()
+            if rig:
+                rig.hide_render = rig_hidden
+            for obj in context.selected_objects:
+                obj.select_set(False)
+            for obj in selected:
+                obj.select_set(True)
+            for collection in hidden:
+                collection.hide_viewport = True
+            context.view_layer.objects.active = active
+            if active and mode != 'OBJECT':
+                bpy.ops.object.mode_set(mode=mode)
 
         return {'FINISHED'}  # this lets blender know the operator finished successfully.
 

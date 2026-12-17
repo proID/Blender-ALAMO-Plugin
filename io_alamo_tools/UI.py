@@ -121,7 +121,7 @@ class keyframeProxySet(bpy.types.Operator):
 
             bone.keyframe_insert(data_path="proxyIsHiddenAnimation", group=bone.name)
 
-        for area in bpy.context.screen.areas:
+        for area in context.screen.areas if context.screen else ():
             if area.type == "DOPESHEET_EDITOR":
                 area.tag_redraw()
 
@@ -136,29 +136,20 @@ class keyframeProxyDelete(bpy.types.Operator):
     @classmethod
     def poll(cls, context):
         bones = bpy.context.selected_pose_bones
-        action = utils.getCurrentAction()
-        frame = bpy.context.scene.frame_current
-
-        if bones is None or len(bones) <= 0 or action is None:
+        if not bones:
             return False
-
-        for bone in list(bones):
-            keyframes = action.fcurves.find(
-                bone.path_from_id() + ".proxyIsHiddenAnimation"
-            )
-            if keyframes is not None:
-                for keyframe in keyframes.keyframe_points:
-                    if int(keyframe.co[0]) == frame:
-                        return True
-
-        return False
+        frame = context.scene.frame_current
+        paths = {bone.path_from_id("proxyIsHiddenAnimation") for bone in bones}
+        return any(curve.data_path in paths and
+                   any(point.co.x == frame for point in curve.keyframe_points)
+                   for curve in utils.active_curves(context.pose_object))
 
     def execute(self, context):
         bones = list(bpy.context.selected_pose_bones)
         for bone in bones:
             bone.keyframe_delete(data_path="proxyIsHiddenAnimation")
 
-        for area in bpy.context.screen.areas:
+        for area in context.screen.areas if context.screen else ():
             if area.type in ("DOPESHEET_EDITOR", "VIEW_3D"):
                 area.tag_redraw()
 
@@ -171,7 +162,7 @@ class ValidateFileButton(bpy.types.Operator):
 
     def execute(self, context):
         mesh_list = validation.create_export_list(
-            bpy.context.scene.collection, True, "DATA"
+            context.scene.collection, True
         )
 
         # check if export objects satisfy requirements (has material, UVs, ...)
@@ -584,7 +575,7 @@ def register():
     bpy.types.Scene.ActiveSkeleton = PointerProperty(type=skeletonEnumClass)
     bpy.types.Scene.modelFileName = StringProperty(name="")
 
-    bpy.types.Action.AnimationEndFrame = IntProperty(default=24)
+    bpy.types.Action.AnimationEndFrame = IntProperty(default=24, min=0)
 
     bpy.types.EditBone.Visible = BoolProperty(default=True)
     bpy.types.EditBone.EnableProxy = BoolProperty()
@@ -599,23 +590,21 @@ def register():
 
 
 def unregister():
+    del bpy.types.Object.Hidden
+    del bpy.types.Object.HasCollision
+    del bpy.types.EditBone.billboardMode
+    del bpy.types.EditBone.ProxyName
+    del bpy.types.EditBone.altDecreaseStayHidden
+    del bpy.types.PoseBone.proxyIsHiddenAnimation
+    del bpy.types.EditBone.proxyIsHidden
+    del bpy.types.EditBone.EnableProxy
+    del bpy.types.EditBone.Visible
+    del bpy.types.Action.AnimationEndFrame
+    del bpy.types.Scene.modelFileName
+    del bpy.types.Scene.ActiveSkeleton
+
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)
-
-    bpy.types.Scene.ActiveSkeleton
-
-    bpy.types.Action.AnimationEndFrame
-
-    bpy.types.EditBone.Visible
-    bpy.types.EditBone.EnableProxy
-    bpy.types.EditBone.proxyIsHidden
-    bpy.types.PoseBone.proxyIsHiddenAnimation
-    bpy.types.EditBone.altDecreaseStayHidden
-    bpy.types.EditBone.ProxyName
-    bpy.types.EditBone.billboardMode
-
-    bpy.types.Object.HasCollision
-    bpy.types.Object.Hidden
 
 
 if __name__ == "__main__":

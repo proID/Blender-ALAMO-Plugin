@@ -1,5 +1,5 @@
 import bpy
-from . import settings, utils, import_ala
+from . import settings, utils, import_ala, shadow
 
 from bpy.props import (StringProperty,
                        BoolProperty,
@@ -21,7 +21,6 @@ from bpy.props import *
 from bpy_extras.io_utils import ExportHelper, ImportHelper
 import sys
 import os
-from os import listdir
 import bmesh
 
 
@@ -61,6 +60,13 @@ class ALO_Importer(bpy.types.Operator):
         default=True,
     )
 
+    shadowHoleLimit: IntProperty(
+        name="Fill Shadow Holes (Edges)",
+        description="Cap shadow boundary loops up to this many edges on the imported mesh. "
+                    "Zero preserves open boundaries. Review repairs before export",
+        default=0, min=0, soft_max=32,
+    )
+
     textureOverride: EnumProperty(
         name = "Submod Texture Override",
         description = "Try to import textures from a different submod",
@@ -79,6 +85,7 @@ class ALO_Importer(bpy.types.Operator):
         layout = self.layout
 
         layout.prop(self, "importAnimations")
+        layout.prop(self, "shadowHoleLimit")
         layout.prop(self, "parentName")
         layout.prop(self, "textureOverride")
 
@@ -115,7 +122,7 @@ class ALO_Importer(bpy.types.Operator):
                     file.seek(4, 1)  # skip size
                     read_conncetion(armatureData, meshNameList)
                 elif active_chunk == b"\x03\x06\x00\00":
-                    read_proxy()
+                    read_proxy(armatureData)
 
         #armature and bones
 
@@ -132,25 +139,8 @@ class ALO_Importer(bpy.types.Operator):
                 self.billboard = 0
                 self.matrix = None
 
-        def removeShadowDoubles():
-            for object in bpy.data.objects:
-                if(object.type == 'MESH'):
-                    if(len(object.material_slots) <= 0):
-                        continue  # already existing objects might not have a material
-                    shader = object.material_slots[0].material.shaderList.shaderList
-                    if (shader == 'MeshCollision.fx' or shader == 'RSkinShadowVolume.fx' or shader == 'MeshShadowVolume.fx'):
-                        bpy.ops.object.select_all(action='DESELECT')
-
-                        bpy.context.view_layer.objects.active = object
-                        object.select_set(True)
-                        bpy.ops.object.mode_set(mode='EDIT')
-                        bpy.ops.mesh.select_all(action='SELECT')
-                        bpy.ops.mesh.remove_doubles()
-                        bpy.ops.object.mode_set(mode='OBJECT')
-
         def createArmature():
 
-            global fileName
 
             # create armature
             armatureBlender = bpy.data.armatures.new(fileName + "Armature")
@@ -182,6 +172,7 @@ class ALO_Importer(bpy.types.Operator):
 
             for bone in armatureData.bones:
                 createBone(bone, armatureBlender, armatureData)
+                bone_names.append(bone.name)
 
             bpy.ops.object.mode_set(mode='OBJECT')
 
@@ -232,6 +223,7 @@ class ALO_Importer(bpy.types.Operator):
 
             bone_matrix = []  # initialize for use
             bone = armatureBlender.edit_bones.new(boneData.name)
+            boneData.name = bone.name  # Blender may disambiguate duplicate bone names.
             bone.tail = mathutils.Vector([0, 1, 0])
 
             if boneData.visible == 1:
@@ -261,12 +253,6 @@ class ALO_Importer(bpy.types.Operator):
                 self.nMaterials = 0
                 self.subMeshList = []
 
-            def getNVerts(self):
-                nVerts = 0
-                for subMesh in self.subMeshList:
-                    nVerts += subMesh.nVertices
-                return nVerts
-
         class subMeshClass():
             def __init__(self):
                 self.nVertices = 0
@@ -281,16 +267,32 @@ class ALO_Importer(bpy.types.Operator):
                 self.boneIndex = []
 
         def construct_mesh(currentMesh):
+            merge_vertices = False
+            is_shadow = False
+            if len(currentMesh.subMeshList) == 1:
+                part = currentMesh.subMeshList[0]
+                shader = part.material.shaderList.shaderList
+                if shader in ('MeshShadowVolume.fx', 'RSkinShadowVolume.fx'):
+                    is_shadow = True
+                    weights = part.boneIndex if part.animationMapping else None
+                    restored = shadow.restore_surface(part.vertices, part.faces, weights)
+                    if restored is not None:
+                        indices, part.faces = restored
+                        part.vertices = [part.vertices[i] for i in indices]
+                        part.UVs = [part.UVs[i] for i in indices]
+                        part.boneIndex = [part.boneIndex[i] for i in indices]
+                        part.nVertices = len(indices)
+                        part.nFaces = len(part.faces)
+                    else:
+                        merge_vertices = True
 
             vertices = []
             faces = []
             UVs = []
-            animationMapping = []
             for subMesh in currentMesh.subMeshList:
                 vertices += subMesh.vertices
                 faces += subMesh.faces
                 UVs += subMesh.UVs
-                animationMapping += subMesh.animationMapping
 
             mesh.from_pydata(vertices, [], faces)
 
@@ -313,7 +315,22 @@ class ALO_Importer(bpy.types.Operator):
 
             # create UVs
             createUVLayer("UVMap", UVs)
-            assign_vertex_groups(animationMapping, currentMesh)
+            assign_vertex_groups(currentMesh)
+            if merge_vertices:
+                # Legacy fallback for shadows without exact seams.
+                bm = bmesh.new()
+                try:
+                    bm.from_mesh(mesh)
+                    bmesh.ops.remove_doubles(bm, verts=bm.verts[:], dist=0.0001)
+                    bm.to_mesh(mesh)
+                finally:
+                    bm.free()
+
+            if is_shadow and self.shadowHoleLimit >= 3:
+                count = shadow.fill_holes(mesh, self.shadowHoleLimit)
+                if count:
+                    self.report({'WARNING'}, f"ALAMO - Filled {count} shadow hole(s) on {mesh.name}. "
+                                "Review the imported mesh before exporting")
 
             return mesh
 
@@ -358,7 +375,6 @@ class ALO_Importer(bpy.types.Operator):
         def processMeshChunk():
             # name chunk
             currentMesh = meshClass()
-            meshList.append(currentMesh)
             currentMesh.name = get_mesh_name()
 
             readMeshInfo(currentMesh)
@@ -375,9 +391,8 @@ class ALO_Importer(bpy.types.Operator):
                 faceOffset += currentSubMesh.nVertices
                 counter += 1
 
-            contructed_mesh = construct_mesh(currentMesh)
-            name = contructed_mesh.name
-            return name
+            construct_mesh(currentMesh)
+            return currentMesh.obj.name
 
         def read_mesh_data(currentSubMesh):
             file.seek(4, 1)  # skip header
@@ -582,7 +597,8 @@ class ALO_Importer(bpy.types.Operator):
             return node_group
 
         def set_up_textures(material):
-            material.use_nodes = True
+            if bpy.app.version < (5, 0, 0):
+                material.use_nodes = True
             nt = material.node_tree
             nodes = nt.nodes
             links = nt.links
@@ -596,7 +612,7 @@ class ALO_Importer(bpy.types.Operator):
             my_group = 'null'
 
             if ("Additive" in material.shaderList.shaderList):
-                material.blend_method = "BLEND"
+                material.surface_render_method = "BLENDED"
                 my_group = material_group_additive(
                     self, context, custom_node_name, material, True)
                 mat_group = nt.nodes.new("ShaderNodeGroup")
@@ -604,7 +620,7 @@ class ALO_Importer(bpy.types.Operator):
                 mat_group.location.x -= 200.0
                 links.new(mat_group.outputs[0], output.inputs['Surface'])
             elif ("Alpha" in material.shaderList.shaderList):
-                material.blend_method = "BLEND"
+                material.surface_render_method = "BLENDED"
                 my_group = material_group_additive(
                     self, context, custom_node_name, material, False)
                 mat_group = nt.nodes.new("ShaderNodeGroup")
@@ -627,60 +643,19 @@ class ALO_Importer(bpy.types.Operator):
                 links.new(mat_group.outputs[2], bsdf.inputs['Normal'])
 
         def create_material(currentSubMesh):
-            if currentSubMesh.material.name != "DUMMYMATERIAL":
-                return
-
-            oldMat = currentSubMesh.material
-
-            texName = currentSubMesh.material.BaseTexture
-            texName = texName[0:len(texName) - 4] + " Material"
-            if texName in bpy.data.materials and oldMat.shaderList.shaderList != bpy.data.materials.get(texName).shaderList.shaderList:
-                texName += "1"
-            mat = assign_material(texName)
-
-            mat.shaderList.shaderList = oldMat.shaderList.shaderList
-
-            # TODO: Extract set_alamo_shader's shader finder to new function, use that here.
-            material_props = ["BaseTexture", "NormalTexture", "GlossTexture", "WaveTexture", "DistortionTexture", "CloudTexture", "CloudNormalTexture", "Emissive", "Diffuse", "Specular", "Shininess", "Colorization", "DebugColor", "UVOffset", "Color", "UVScrollRate", "DiffuseColor",
-                              "EdgeBrightness", "BaseUVScale", "WaveUVScale", "DistortUVScale", "BaseUVScrollRate", "WaveUVScrollRate", "DistortUVScrollRate", "BendScale", "Diffuse1", "CloudScrollRate", "CloudScale", "SFreq",  "TFreq", "DistortionScale", "Atmosphere", "CityColor", "AtmospherePower", "SpecularTexture"]
-
-            for texture in material_props:
-                if texture in oldMat:
-                    mat[texture] = oldMat[texture]
-
+            # Keep each submesh's own RNA properties. Blender 5 separates them
+            # from custom ID properties, and a shared placeholder loses values.
+            mat = currentSubMesh.material
             obj = bpy.context.object
-
-            obj.data.materials.clear()
+            if mat.BaseTexture != "None":
+                mat.name = os.path.splitext(mat.BaseTexture)[0] + " Material"
             obj.data.materials.append(mat)
-            currentSubMesh.material = mat
-
-            if mat.shaderList.shaderList in (
-                'RSkinAdditive.fx',
-                'RSkinAlpha.fx',
-                'RSkinBumpColorize.fx',
-                'RSkinGloss.fx',
-                'RSkinGlossColorize.fx',
-                'RSkinShadowVolume.fx'
-            ):
-                armature = utils.findArmature()
-                if armature:
-                    for bone in armature.data.bones:
-                        if bone.name not in [vg.name for vg in obj.vertex_groups]:
-                            obj.vertex_groups.new(name=bone.name)
-
-        def assign_material(name):
-            if name in bpy.data.materials:
-                return bpy.data.materials.get(name)
-            else:
-                return bpy.data.materials.new(name)
-
 
         def create_object(currentMesh):
             global mesh
             mesh = bpy.data.meshes.new(currentMesh.name)
             object = bpy.data.objects.new(mesh.name, mesh)
-            global MeshNameList
-            MeshNameList.append(object.name)
+            currentMesh.obj = object
 
             # Link object to collection
             importCollection.objects.link(object)
@@ -736,7 +711,6 @@ class ALO_Importer(bpy.types.Operator):
             file.seek(5, 1)  # skip chunk size and child header
             length = struct.unpack("H", file.read(
                 1) + b'\x00')  # get string length
-            global texture_function_name
             texture_function_name = ""
             counter = 0
             while counter < length[0] - 1:
@@ -755,12 +729,13 @@ class ALO_Importer(bpy.types.Operator):
                 texture_name = texture_name + letter
                 counter += 1
             # replace texture format with .dds
-            if texture_name != "None":
-                texture_name = texture_name[0:len(texture_name) - 4] + ".dds"
+            if texture_name != "None" and not texture_name.lower().endswith(".dds"):
+                texture_name = os.path.splitext(texture_name)[0] + ".dds"
             file.seek(1, 1)  # skip string end byte
             
-            load_image(texture_name)
-            exec('material.' + texture_function_name + '= texture_name')
+            if validate_material_prop(texture_function_name) and texture_function_name.endswith("Texture"):
+                load_image(texture_name)
+                setattr(material, texture_function_name, texture_name)
 
         def createUVLayer(layerName, uv_coordinates):
             vert_uvs = uv_coordinates
@@ -770,20 +745,8 @@ class ALO_Importer(bpy.types.Operator):
 
         def set_alamo_shader(currentSubMesh):  # create material and assign
             shaderName = read_string()
-            obj = bpy.context.object
+            mat = bpy.data.materials.new(os.path.splitext(shaderName)[0])
 
-            if shaderName == 'MeshCollision.fx':
-                mat = assign_material("COLLISION")
-            elif shaderName == 'MeshShadowVolume.fx':
-                mat = assign_material("SHADOW")
-            elif shaderName == ['RSkinShadowVolume.fx']:
-                mat = assign_material("SKINSHADOW")
-            else:
-                mat = assign_material("DUMMYMATERIAL")
-                # DUMMYMATERIAL is a temporary material to allow Alamo shader properties to be assigned.
-                # Can't assign final material because material names are now based on BaseTexture, and textures aren't known yet. Probably a better way to do this.
-
-            # find shader, ignoring case
             currentKey = None
             for key in settings.material_parameter_dict:
                 if(key.lower() == shaderName.lower()):
@@ -797,39 +760,33 @@ class ALO_Importer(bpy.types.Operator):
 
             mat.shaderList.shaderList = currentKey
 
-            obj.data.materials.append(mat)
             currentSubMesh.material = mat
 
-        def assign_vertex_groups(animation_mapping, currentMesh):
-            obj = bpy.context.view_layer.objects.active
-            counter = 0
-            armatureObject = utils.findArmature()
-            n_vertices = currentMesh.getNVerts()
-
-            bone_indices = []
-            for subMesh in currentMesh.subMeshList:
-                bone_indices += subMesh.boneIndex
-
-            if (len(animation_mapping) != 0 and len(obj.vertex_groups) > 0):
-                mod = obj.modifiers.new('MyRigModif', 'ARMATURE')
-                mod.object = armatureObject
-                mod.use_bone_envelopes = False
-                mod.use_vertex_groups = True
-
-                while counter < n_vertices:
-                    group_index = animation_mapping[bone_indices[counter]]
-                    if group_index < len(obj.vertex_groups):
-                        obj.vertex_groups[group_index].add([counter], 1, 'ADD')
-                    counter += 1
+        def assign_vertex_groups(currentMesh):
+            if not any(part.animationMapping for part in currentMesh.subMeshList):
+                return
+            obj = currentMesh.obj
+            mod = obj.modifiers.new('MyRigModif', 'ARMATURE')
+            mod.object = utils.findArmature()
+            mod.use_bone_envelopes = False
+            mod.use_vertex_groups = True
+            groups = [obj.vertex_groups.new(name=name) for name in bone_names]
+            # Each submesh uses its own palette of indices in ALO skeleton order.
+            for part in currentMesh.subMeshList:
+                if not part.animationMapping:
+                    continue
+                for index, local in enumerate(part.boneIndex, start=part.faceOffset):
+                    group_index = part.animationMapping[local]
+                    groups[group_index].add([index], 1, 'ADD')
 
         # proxy and connection functions
 
         def get_n_objects_n_proxies():
             size = read_chunk_length()
             file.seek(2, 1)
-            n_objects = struct.unpack("l", file.read(4))
+            n_objects = struct.unpack("<I", file.read(4))
             file.seek(2, 1)
-            n_proxies = struct.unpack("l", file.read(4))
+            n_proxies = struct.unpack("<I", file.read(4))
             n_objects_proxies = {
                 "n_objects": n_objects[0], "n_proxies": n_proxies[0]}
 
@@ -851,14 +808,14 @@ class ALO_Importer(bpy.types.Operator):
             obj = None
             if mesh_index < len(meshNameList):  # light objects can mess this up
                 obj = bpy.data.objects[meshNameList[mesh_index]]
-            bone = armatureBlender.data.bones[bone_index]
+            bone = armatureBlender.data.bones[armatureData.bones[bone_index].name]
             if obj != None:
                 if bone.name != 'Root':
                     constraint = obj.constraints.new('CHILD_OF')
                     constraint.target = armatureBlender
                     constraint.subtarget = bone.name
 
-        def read_proxy():
+        def read_proxy(armatureData):
             chunk_length = struct.unpack("I", file.read(4))[0]
             file.seek(1, 1)  # skip header
             name_length = struct.unpack("B", file.read(1))[0]
@@ -890,7 +847,7 @@ class ALO_Importer(bpy.types.Operator):
 
             bpy.context.view_layer.objects.active = armatureBlender
             bpy.ops.object.mode_set(mode='EDIT')  # go to Edit mode
-            bone = armatureBlender.data.edit_bones[armatureBlender.data.bones[proxy_bone_index].name]
+            bone = armatureBlender.data.edit_bones[armatureData.bones[proxy_bone_index].name]
             bone.EnableProxy = True
             bone.ProxyName = proxy_name
             bone.proxyIsHidden = proxyIsHidden
@@ -939,60 +896,26 @@ class ALO_Importer(bpy.types.Operator):
             file.seek(1, 1)  # skip end byte of name
             return string
         
-        def hideObject(object):
-
-            # set correct area type via temp context override
-            area = None
-            for window in bpy.context.window_manager.windows:
-                screen = window.screen
-                for a in screen.areas:
-                    if a.type == 'VIEW_3D':
-                        area = a
-                        break
-
-            with context.temp_override(area=area):
-                bpy.ops.object.select_all(action='DESELECT')
-                object.select_set(True)
-                bpy.ops.object.hide_view_set()
-                object.hide_render = True
-
         def hideLODs():
-            # hides all but the most detailed LOD in Blender
-            for object in bpy.data.objects:
-                if(object.type == 'MESH'):
-                    # check if name ends with LOD
-                    if object.name[len(object.name)-4:len(object.name)-1] == 'LOD':
-                        # check for hightest LOD
-                        lodCounter = 0
-                        while (object.name[:-1]+str(lodCounter) in bpy.data.objects):
-                            lodCounter += 1
-                        # hide smaller LODS
-                        counter = 0
-                        while(counter < lodCounter-1):
-                            hideObject(
-                                bpy.data.objects[object.name[:-1] + str(counter)])
-                            counter += 1
-
-            # hide object if its a shadow or a collision
-            for object in bpy.data.objects:
-                if object.type == 'MESH':
-                    if len(object.material_slots) != 0:
-                        shader = object.material_slots[0].material.shaderList.shaderList
-                        if(shader == 'MeshCollision.fx' or shader == 'RSkinShadowVolume.fx' or shader == 'MeshShadowVolume.fx'):
-                            hideObject(object)
-
-            # hide objects that are set to not visible
-            for object in bpy.data.objects:
-                if (object.type == 'MESH'):
-                    if object.Hidden == True:
-                        hideObject(object)
+            # Only touch objects created by this import. No viewport override is
+            # necessary, so the same code also works in background mode.
+            for obj in importCollection.objects:
+                if obj.type != 'MESH':
+                    continue
+                shader = obj.data.materials[0].shaderList.shaderList if obj.data.materials else None
+                name = obj.name
+                lower_lod = (name[-4:-1] == 'LOD' and name[-1].isdigit()
+                             and name[:-1] + str(int(name[-1]) + 1) in importCollection.objects)
+                if obj.Hidden or lower_lod or shader in ('MeshCollision.fx', 'RSkinShadowVolume.fx', 'MeshShadowVolume.fx'):
+                    obj.hide_set(True)
+                    obj.hide_render = True
 
         def deleteRoot():
             armature = utils.findArmature()
             armature.select_set(True)  # select the skeleton
             context.view_layer.objects.active = armature
 
-            if bpy.ops.object.mode != 'EDIT':
+            if armature.mode != 'EDIT':
                 bpy.ops.object.mode_set(mode='EDIT')
             if 'Root' in armature.data.edit_bones:
                 armature.data.edit_bones.remove(
@@ -1035,13 +958,9 @@ class ALO_Importer(bpy.types.Operator):
                     return
 
         def validate_material_prop(name):
-            material_props = ["BaseTexture", "NormalTexture", "GlossTexture", "WaveTexture", "DistortionTexture", "CloudTexture", "CloudNormalTexture", "Emissive", "Diffuse", "Specular", "Shininess", "Colorization" \
-                , "DebugColor", "UVOffset", "Color", "UVScrollRate", "DiffuseColor", "EdgeBrightness", "BaseUVScale", "WaveUVScale", "DistortUVScale", "BaseUVScrollRate", "WaveUVScrollRate", "DistortUVScrollRate", "BendScale" \
-                , "Diffuse1", "CloudScrollRate", "CloudScale", "SFreq", "TFreq", "DistortionScale", "Atmosphere", "CityColor", "AtmospherePower", "SpecularTexture"]
-
-            if(name in material_props):
+            if name in settings.material_properties:
                 return True
-            self.report({"WARNING"}, "ALAMO - Unknown material porperty: " + name)
+            self.report({"WARNING"}, "ALAMO - Unknown material property: " + name)
             return False
 
         def read_int(material):
@@ -1051,7 +970,7 @@ class ALO_Importer(bpy.types.Operator):
             value = struct.unpack('<I', file.read(4))[0]
 
             if validate_material_prop(name):
-                exec('material.' + name + '= value')
+                setattr(material, name, value)
 
         def read_float(material):
             file.seek(4, 1)  # skip size
@@ -1060,7 +979,7 @@ class ALO_Importer(bpy.types.Operator):
             value = struct.unpack('<f', file.read(4))[0]
 
             if validate_material_prop(name):
-                exec('material.' + name + '= value')
+                setattr(material, name, value)
 
         def read_float3(material):
             file.seek(4, 1)  # skip size
@@ -1073,7 +992,7 @@ class ALO_Importer(bpy.types.Operator):
             value = (value1, value2, value3)
 
             if validate_material_prop(name):
-                exec('material.' + name + '= value')
+                setattr(material, name, value)
 
         def read_float4(material):
             file.seek(4, 1)  # skip size
@@ -1087,53 +1006,29 @@ class ALO_Importer(bpy.types.Operator):
             value = (value1, value2, value3, value4)
 
             if validate_material_prop(name):
-                exec('material.' + name + '= value')
+                setattr(material, name, value)
 
         def setRenderToEevee():
             bpy.context.scene.render.engine = 'BLENDER_EEVEE'
 
         def loadAnimations(filePath):
-            # remove ending
-            filePath = filePath[0:-4]
-            fileNameIndex = filePath.rfind("\\") + 1
-            path = filePath[0:fileNameIndex]
-            fileName = filePath[fileNameIndex:]
-            bpy.context.scene.modelFileName = fileName
-
-            animationFiles = []
-
-            for file in listdir(path):
-                fileExt = file[-4:]
-                if(fileExt.lower() == ".ala" and file[0:len(fileName)] == fileName):
-                    animationFiles.append(file)
-
+            directory = os.path.dirname(os.path.abspath(filePath))
+            prefix = fileName.casefold() + "_"
             importer = import_ala.AnimationImporter()
-            arm = utils.findArmature()
-            arm.animation_data_create()
+            for name in sorted(os.listdir(directory), key=str.casefold):
+                stem, ext = os.path.splitext(name)
+                if ext.casefold() != '.ala' or not stem.casefold().startswith(prefix):
+                    continue
+                try:
+                    importer.loadAnimation(os.path.join(directory, name))
+                except import_ala.IncompatibleAnimationError as exc:
+                    # A different model may have this model's name as a prefix.
+                    self.report({'WARNING'}, f"ALAMO - Skipping {name}: {exc}")
 
-            for animFile in animationFiles:
-                importer.loadAnimation(path + animFile)
+        bone_names = []
+        fileName = os.path.splitext(os.path.basename(self.properties.filepath))[0]
+        utils.setModeToObject()
 
-        global assignedVertexGroups
-        assignedVertexGroups = []
-        global MeshNameList
-        MeshNameList = []
-        global doubleMeshes
-        doubleMeshes = []
-        global boneNameListALO
-        boneNameListALO = []
-        global boneConnectedDict
-        boneConnectedDict = {}
-
-        global meshList
-        meshList = []
-
-        global fileName
-        fileName = self.properties.filepath.split("\\")
-        fileName = fileName[len(fileName) - 1]
-        fileName = fileName[:len(fileName) - 4]
-
-        global importCollection
         importCollection = bpy.data.collections.new(fileName)
         bpy.context.scene.collection.children.link(importCollection)
 
@@ -1143,19 +1038,20 @@ class ALO_Importer(bpy.types.Operator):
         if(originalArmature != None):
             activeArmatureBackup = originalArmature.name
 
-        global file
         filepath = self.properties.filepath
-        file = open(filepath, 'rb')  # open file in read binary mode
-        # setRenderToEevee()
-        process_active_junk()
-        removeShadowDoubles()
+        with open(filepath, 'rb') as file:
+            process_active_junk()
         hideLODs()
         deleteRoot()
-        if(self.importAnimations):
+        old_model = context.scene.modelFileName
+        context.scene.modelFileName = fileName
+        if self.importAnimations:
             loadAnimations(filepath)
+            utils.setModeToObject()
 
         # restore previous active armature
-        if(activeArmatureBackup != 'None'):
+        if activeArmatureBackup != 'None':
+            context.scene.modelFileName = old_model
             createdArmature = utils.findArmature()  # get new armature
             bpy.context.scene.ActiveSkeleton.skeletonEnum = activeArmatureBackup  # restore
             armature = utils.findArmature()
@@ -1166,9 +1062,10 @@ class ALO_Importer(bpy.types.Operator):
                     createdArmature.parent = armature
                     createdArmature.parent_bone = self.parentName
                     createdArmature.parent_type = 'BONE'
-        for object in bpy.data.objects:
-            for constraint in object.constraints:
-                constraint.inverse_matrix = mathutils.Matrix.Identity(4)
+        for obj in importCollection.objects:
+            for constraint in obj.constraints:
+                if constraint.type == 'CHILD_OF':
+                    constraint.inverse_matrix = mathutils.Matrix.Identity(4)
         return {'FINISHED'}            # this lets blender know the operator finished successfully.
 
     def invoke(self, context, event):
